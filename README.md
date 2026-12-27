@@ -210,6 +210,17 @@ npm run dev
 
 Set `API_PROXY_TARGET` if the API is not on `http://localhost:8000`.
 
+## Vercel frontend deployment
+
+Vercel can host the React frontend, but it does not deploy this application's PostgreSQL/PostGIS, Redis, Celery workers, or FastAPI service from the Vite frontend project. Keep the backend on a separate host running the Docker production stack.
+
+1. In Vercel, set the project's **Root Directory** to `frontend`. The `frontend/vercel.json` rewrite serves the React Router app for client-side routes.
+2. Set the Vercel environment variable `VITE_API_BASE_URL` to the public backend origin only, for example `https://api.example.com` (no `/api` suffix and no trailing slash). It is a public URL, not a secret. Redeploy after setting it.
+3. On the backend host, set `PUBLIC_DOMAIN` to the backend hostname and set `CORS_ORIGINS` to the exact Vercel site origin, such as `https://your-project.vercel.app`. Multiple allowed origins can be comma-separated. Do not use `*` for production origins.
+4. Verify `https://api.example.com/ready` and `https://your-project.vercel.app/`, then test registration, login, restaurant loading, and checkout in provider test mode.
+
+Without a separately reachable backend and the matching CORS origin, Vercel can render the landing page but API-backed features and transactions will not work. The browser-visible `VITE_API_BASE_URL` must never contain credentials.
+
 ## API documentation
 
 Interactive docs: http://localhost:8000/docs

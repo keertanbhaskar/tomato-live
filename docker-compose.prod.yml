@@ -1,0 +1,250 @@
+services:
+  db:
+    image: postgis/postgis:16-3.5
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: tomato
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+      POSTGRES_DB: tomato_live
+    secrets:
+      - db_password
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./backend/docker/postgres/01-postgis.sql:/docker-entrypoint-initdb.d/01-postgis.sql:ro
+    networks:
+      - app
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tomato -d tomato_live"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    logging: &default_logging
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--aclfile", "/run/secrets/redis_acl"]
+    secrets:
+      - redis_password
+      - redis_acl
+    volumes:
+      - redis_data:/data
+    networks:
+      - app
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$(cat /run/secrets/redis_password)\" redis-cli ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    logging: *default_logging
+
+  migrate:
+    build:
+      context: ./backend
+      target: production
+    restart: "no"
+    environment: &backend_environment
+      ENVIRONMENT: production
+      LOG_LEVEL: INFO
+      DATABASE_URL_FILE: /run/secrets/database_url
+      DATABASE_URL_SYNC_FILE: /run/secrets/database_url_sync
+      REDIS_URL_FILE: /run/secrets/redis_url
+      CELERY_BROKER_URL_FILE: /run/secrets/celery_broker_url
+      CELERY_RESULT_BACKEND_FILE: /run/secrets/celery_result_backend
+      JWT_SECRET_FILE: /run/secrets/jwt_secret
+      PAYMENT_WEBHOOK_SECRET_FILE: /run/secrets/payment_webhook_secret
+      PAYMENT_PROVIDER: razorpay
+      RAZORPAY_KEY_ID_FILE: /run/secrets/razorpay_key_id
+      RAZORPAY_KEY_SECRET_FILE: /run/secrets/razorpay_key_secret
+      RAZORPAY_WEBHOOK_SECRET_FILE: /run/secrets/razorpay_webhook_secret
+      MSG91_AUTH_KEY_FILE: /run/secrets/msg91_auth_key
+      MSG91_TEMPLATE_ID: ${MSG91_TEMPLATE_ID:?Set MSG91_TEMPLATE_ID}
+      CORS_ORIGINS: ${CORS_ORIGINS:-https://${PUBLIC_DOMAIN:?Set PUBLIC_DOMAIN}}
+      ALLOWED_HOSTS: ${PUBLIC_DOMAIN},localhost,127.0.0.1,api
+      ENABLE_EVAL_ACTORS: "false"
+      LLM_PROVIDER: ""
+      LLM_API_KEY: ""
+      LLM_MODEL: ""
+    secrets: &application_secrets
+      - database_url
+      - database_url_sync
+      - redis_url
+      - celery_broker_url
+      - celery_result_backend
+      - jwt_secret
+      - payment_webhook_secret
+      - razorpay_key_id
+      - razorpay_key_secret
+      - razorpay_webhook_secret
+      - msg91_auth_key
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: ["alembic", "upgrade", "head"]
+    networks:
+      - app
+      - egress
+    logging: *default_logging
+
+  api:
+    build:
+      context: ./backend
+      target: production
+    restart: unless-stopped
+    environment: *backend_environment
+    secrets: *application_secrets
+    expose:
+      - "8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    command:
+      ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "${API_WORKERS:-2}", "--proxy-headers", "--forwarded-allow-ips", "*"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 45s
+    networks:
+      - app
+      - egress
+    logging: *default_logging
+
+  worker:
+    build:
+      context: ./backend
+      target: production
+    restart: unless-stopped
+    environment: *backend_environment
+    secrets: *application_secrets
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    command:
+      ["celery", "-A", "app.workers.celery_app:celery_app", "worker", "--loglevel=INFO", "--concurrency=${CELERY_CONCURRENCY:-2}"]
+    networks:
+      - app
+      - egress
+    logging: *default_logging
+
+  beat:
+    build:
+      context: ./backend
+      target: production
+    restart: unless-stopped
+    environment: *backend_environment
+    secrets: *application_secrets
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    command:
+      ["celery", "-A", "app.workers.celery_app:celery_app", "beat", "--loglevel=INFO", "--schedule=/var/lib/celery/celerybeat-schedule"]
+    volumes:
+      - celerybeat_data:/var/lib/celery
+    networks:
+      - app
+      - egress
+    logging: *default_logging
+
+  frontend:
+    build:
+      context: ./frontend
+      target: production
+    restart: unless-stopped
+    expose:
+      - "80"
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - app
+      - edge
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1/"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    logging: *default_logging
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      PUBLIC_DOMAIN: ${PUBLIC_DOMAIN:?Set PUBLIC_DOMAIN}
+      ACME_EMAIL: ${ACME_EMAIL:?Set ACME_EMAIL}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      frontend:
+        condition: service_healthy
+    networks:
+      - edge
+    logging: *default_logging
+
+networks:
+  app:
+    internal: true
+  egress:
+  edge:
+
+volumes:
+  postgres_data:
+    name: tomato-live-production-postgres
+  redis_data:
+    name: tomato-live-production-redis
+  celerybeat_data:
+    name: tomato-live-production-beat
+  caddy_data:
+    name: tomato-live-production-caddy-data
+  caddy_config:
+    name: tomato-live-production-caddy-config
+
+secrets:
+  db_password:
+    file: ${PRODUCTION_SECRETS_DIR:?Set PRODUCTION_SECRETS_DIR}/db_password
+  redis_password:
+    file: ${PRODUCTION_SECRETS_DIR:?Set PRODUCTION_SECRETS_DIR}/redis_password
+  redis_acl:
+    file: ${PRODUCTION_SECRETS_DIR:?Set PRODUCTION_SECRETS_DIR}/redis_acl
+  database_url:
+    file: ${PRODUCTION_SECRETS_DIR:?Set PRODUCTION_SECRETS_DIR}/database_url
+  database_url_sync:
+    file: ${PRODUCTION_SECRETS_DIR:?Set PRODUCTION_SECRETS_DIR}/database_url_sync
+  redis_url:
+    file: ${PRODUCTION_SECRETS_DIR:?Set PRODUCTION_SECRETS_DIR}/redis_url
+  celery_broker_url:
+    file: ${PRODUCTION_SECRETS_DIR:?Set PRODUCTION_SECRETS_DIR}/celery_broker_url
+  celery_result_backend:
+    file: ${PRODUCTION_SECRETS_DIR:?Set PRODUCTION_SECRETS_DIR}/celery_result_backend
+  jwt_secret:
+    file: ${PRODUCTION_SECRETS_DIR:?Set PRODUCTION_SECRETS_DIR}/jwt_secret
+  payment_webhook_secret:
+    file: ${PRODUCTION_SECRETS_DIR:?Set PRODUCTION_SECRETS_DIR}/payment_webhook_secret
+  razorpay_key_id:
+    file: ${PRODUCTION_SECRETS_DIR:?Set PRODUCTION_SECRETS_DIR}/razorpay_key_id
+  razorpay_key_secret:
+    file: ${PRODUCTION_SECRETS_DIR:?Set PRODUCTION_SECRETS_DIR}/razorpay_key_secret
+  razorpay_webhook_secret:
+    file: ${PRODUCTION_SECRETS_DIR:?Set PRODUCTION_SECRETS_DIR}/razorpay_webhook_secret
+  msg91_auth_key:
+    file: ${PRODUCTION_SECRETS_DIR:?Set PRODUCTION_SECRETS_DIR}/msg91_auth_key
